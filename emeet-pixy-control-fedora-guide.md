@@ -1,6 +1,6 @@
 # Install EMEET PIXY Control on Fedora
 
-This guide covers installing [EMEET PIXY Control](https://github.com/Mosh-85/emeet-pixy-control) on Fedora 44. It is based on a working Fedora 44 installation using kernel 7.1 and RPM Fusion.
+This guide covers installing [EMEET PIXY Control](https://github.com/Mosh-85/emeet-pixy-control) on Fedora 44 and 45. The procedure was tested on Fedora 44 with kernel 7.1 and RPM Fusion; Fedora 45 has not yet been validated with the camera. The package names and installation steps below are expected to apply to Fedora 45 as well.
 
 ## What will be installed
 
@@ -74,7 +74,7 @@ sudo akmods --force
 A successful result resembles:
 
 ```text
-Checking kmods exist for 7.x.x-200.fc44.x86_64 [  OK  ]
+Checking kmods exist for <your-kernel-release> [  OK  ]
 ```
 
 Verify the module and commands:
@@ -180,7 +180,24 @@ When selecting a camera in another application, choose **EMEET PIXY Virtual Came
 
 ## Troubleshooting
 
+### The app stops starting after upgrading Fedora
+
+A Fedora release upgrade can move `python3` to a new minor version (Fedora 45
+ships Python 3.15), leaving the app's private environment without PySide6. Update
+the repository and re-run the installer; it rebuilds the environment
+automatically:
+
+```bash
+git pull
+./install.sh
+```
+
 ### The virtual camera is missing
+
+After a kernel update, akmods builds `v4l2loopback` for the new kernel during
+the first boot. Installs made before this fix could start the virtual-camera
+service before the module existed; re-run `./install.sh` once to install the
+updated service, which waits for akmods.
 
 Restart the service and inspect its log:
 

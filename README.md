@@ -62,9 +62,11 @@ Virtual Camera starts automatically when the app launches. The app applies
 privacy before opening a preview and re-applies it after FFmpeg opens the
 physical camera, preventing the startup stream from becoming visible again.
 
-The GUI and installed Waybar helper expose separate tracking and privacy
-controls. Privacy does not permanently change the selected tracking state; when
-privacy is disabled, the camera returns to the latest tracking selection.
+The GUI, tray icon, CLI and installed Waybar helper share separate tracking and
+privacy controls, so a change made from a keyboard shortcut shows up in the app
+within a few seconds. Privacy does not permanently change the selected tracking
+state; when privacy is disabled, the camera returns to the latest tracking
+selection.
 
 The PIXY's proprietary HID protocol does not currently provide a readable
 tracking/privacy status. The app therefore displays the last state set through
@@ -138,9 +140,10 @@ Please open an issue or PR with corrections for your distribution.
 
 ## Install
 
-For Fedora 44, see the [Fedora installation guide](emeet-pixy-control-fedora-guide.md),
-which covers the required dependencies and installation steps. Fedora 44 with
-KDE Plasma is the primary development and test setup.
+For Fedora, see the [Fedora installation guide](emeet-pixy-control-fedora-guide.md)
+for dependencies and installation steps. Fedora 44 with KDE Plasma is the
+primary development and test setup; Fedora 45 has not yet been tested with the
+camera.
 
 ```bash
 git clone https://github.com/Mosh-85/emeet-pixy-control.git
@@ -155,11 +158,16 @@ The installer:
 3. installs the desktop launcher and icon under `~/.local/share`;
 4. installs a PIXY-only udev rule for HID access;
 5. installs and enables the persistent virtual-camera systemd service;
-6. adds the user to the `video` group if necessary.
+6. enables a user service that starts the app in the background with your desktop session;
+7. adds the user to the `video` group if necessary.
 
-The installed user service starts the control app in background mode. The app
-then starts Virtual Camera automatically and applies privacy mode before and
-after the physical stream is opened.
+The user service is tied to systemd's `graphical-session.target`, which KDE
+Plasma and GNOME start automatically. The app then starts Virtual Camera
+automatically and applies privacy mode before and after the physical stream is
+opened. On compositors that do not start `graphical-session.target` (for
+example Hyprland without UWSM), launch
+`~/.local/share/emeet-pixy-control/venv/bin/emeet-pixy-control --background`
+from the compositor's autostart instead.
 
 After installation, launch **EMEET PIXY Control** from your application menu.
 
@@ -172,10 +180,17 @@ The installation also provides a small command-line backend:
 ```bash
 ~/.local/share/emeet-pixy-control/venv/bin/emeet-pixy-cli status
 ~/.local/share/emeet-pixy-control/venv/bin/emeet-pixy-cli center
-~/.local/share/emeet-pixy-control/venv/bin/emeet-pixy-cli track
-~/.local/share/emeet-pixy-control/venv/bin/emeet-pixy-cli idle
-~/.local/share/emeet-pixy-control/venv/bin/emeet-pixy-cli privacy
+~/.local/share/emeet-pixy-control/venv/bin/emeet-pixy-cli privacy-toggle
+~/.local/share/emeet-pixy-control/venv/bin/emeet-pixy-cli tracking-toggle
 ```
+
+`privacy-on`, `privacy-off` and `privacy-toggle` remember where the camera was
+pointing and return there with your tracking preference (`tracking-on`,
+`tracking-off`, `tracking-toggle`). They share state with the app and its tray
+icon, so you can bind them to keyboard shortcuts or a status bar; the
+`~/.local/bin/emeet-pixy-privacy-toggle` helper wraps the same commands. The raw
+`track`, `idle` and `privacy` commands switch the camera mode directly without
+updating that state.
 
 ## Virtual camera service
 
@@ -216,6 +231,18 @@ Keep saved settings by default. To remove them too:
 The script intentionally does **not** remove system packages such as FFmpeg or `v4l2loopback`.
 
 ## Troubleshooting
+
+### The app stops starting after a distribution upgrade
+
+Upgrades such as Fedora 44 → 45 can move `python3` to a new minor version,
+leaving the app's private environment without PySide6
+(`ModuleNotFoundError: No module named 'PySide6'`). Update the repository and
+re-run the installer; it detects the change and rebuilds the environment:
+
+```bash
+git pull
+./install.sh
+```
 
 ### Camera is not visible in Meet/OBS while the GUI preview is running
 

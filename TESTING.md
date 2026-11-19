@@ -8,7 +8,8 @@ Do **not** delete `~/emeet-pixy-control` yet. The GitHub package installs into `
 
 ## 2. Smoke-test the GitHub code without installing it
 
-Your existing CachyOS setup already has the needed runtime dependencies. From the extracted repository folder:
+If the app is already installed and working, the runtime dependencies are in
+place. From the extracted repository folder:
 
 ```bash
 PYTHONPATH=src python -m emeet_pixy_control
@@ -19,6 +20,9 @@ This runs the GitHub version directly and does not replace your current launcher
 Verify the GUI behaves normally, then close it.
 
 ## 3. Install prerequisites (for a clean machine)
+
+On Fedora (RPM Fusion required for FFmpeg and v4l2loopback), follow
+[emeet-pixy-control-fedora-guide.md](emeet-pixy-control-fedora-guide.md).
 
 On CachyOS/Arch:
 

@@ -5,9 +5,11 @@ import os
 import sys
 import subprocess
 import shutil
+import tempfile
 from pathlib import Path
 
 from emeet_pixy_control import __version__
+from emeet_pixy_control import backend as pixy
 
 from PySide6.QtCore import QEvent, QLockFile, Qt, QSettings, QTimer, QProcess, Slot
 from PySide6.QtDBus import QDBusConnection
@@ -21,10 +23,8 @@ from PySide6.QtWidgets import (
 )
 
 PACKAGE_DIR = Path(__file__).resolve().parent
-BACKEND = PACKAGE_DIR / "backend.py"
 ICON = PACKAGE_DIR / "assets" / "emeet-pixy-control.svg"
 FFMPEG = shutil.which("ffmpeg")
-V4L2_CTL = shutil.which("v4l2-ctl")
 
 APP_STYLESHEET = """
 QWidget {
@@ -199,54 +199,6 @@ def normalize_choice(value, valid_values, default):
     return default
 
 
-def resolve_startup_tracking(saved_tracking, default_tracking, privacy_default):
-    if privacy_default:
-        return "privacy"
-
-    tracking = normalize_choice(
-        saved_tracking,
-        ("idle", "track", "privacy"),
-        "idle",
-    )
-
-    if tracking == "privacy":
-        return normalize_choice(
-            default_tracking,
-            ("idle", "track"),
-            "idle",
-        )
-
-    return tracking
-
-
-def camera_toggle_tracking_mode(
-    enabled,
-    saved_tracking="idle",
-    default_tracking="idle",
-):
-    if not enabled:
-        return "privacy"
-
-    tracking = normalize_choice(
-        saved_tracking,
-        ("idle", "track", "privacy"),
-        "idle",
-    )
-
-    if tracking == "privacy":
-        return normalize_choice(
-            default_tracking,
-            ("idle", "track"),
-            "idle",
-        )
-
-    return tracking
-
-
-def should_autostart_virtual_camera(background_mode, configured):
-    return configured
-
-
 def background_service_is_active():
     result = subprocess.run(
         ["systemctl", "--user", "is-active", "--quiet", "emeet-pixy-control.service"],
@@ -281,12 +233,15 @@ class PixyGUI(QMainWindow):
         self.virtual_stopping = False
         self.virtual_starting = False
         self.virtual_lock = QLockFile(
-            str(Path("/tmp/emeet-pixy-control-virtual-camera.lock"))
+            str(
+                Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+                / "emeet-pixy-control-virtual-camera.lock"
+            )
         )
         self.virtual_lock_held = False
         self.preview_before_virtual = True
         self.camera_before_virtual = True
-        self.camera_override_tracking = None
+        self.privacy_active = True
         self.preview_compact = False
         self.full_window_size = None
 
@@ -636,25 +591,17 @@ class PixyGUI(QMainWindow):
         if self.start_minimized:
             self.camera_enabled = False
 
-        privacy_startup = self.bool_setting(
-            "camera/privacy_enabled",
-            True,
+        # The app always starts in privacy mode; load_saved_ui_state() has
+        # already recorded that in the shared state file.
+        self.backend("privacy")
+        self.video_widget.hide()
+        self.released_panel.setText(
+            "<b>PRIVACY MODE ACTIVE</b><br><br>"
+            "The camera stream is hidden until privacy is turned off."
         )
-
-        if privacy_startup:
-            self.backend("privacy")
-            self.video_widget.hide()
-            self.released_panel.setText(
-                "<b>PRIVACY MODE ACTIVE</b><br><br>"
-                "The camera stream is hidden until privacy is turned off."
-            )
-            self.released_panel.show()
-            self.preview_button.setEnabled(False)
-            self.preview_status.setText("Privacy active — preview hidden")
-        elif self.camera_enabled:
-            self.start_camera()
-        else:
-            self.set_camera_enabled(False)
+        self.released_panel.show()
+        self.preview_button.setEnabled(False)
+        self.preview_status.setText("Privacy active — preview hidden")
         self.refresh_status(save=False)
 
         self.refresh_virtual_device_status()
@@ -663,12 +610,10 @@ class PixyGUI(QMainWindow):
         self.virtual_device_timer.timeout.connect(
             self.refresh_virtual_device_status
         )
+        self.virtual_device_timer.timeout.connect(self.sync_shared_state)
         self.virtual_device_timer.start(3000)
 
-        if should_autostart_virtual_camera(
-            self.start_minimized,
-            self.bool_setting("virtual/autostart", True),
-        ):
+        if self.bool_setting("virtual/autostart", True):
             QTimer.singleShot(
                 1500,
                 self.start_background_virtual_camera,
@@ -724,7 +669,7 @@ class PixyGUI(QMainWindow):
         menu.addAction(self.panel_toggle_action)
         menu.addSeparator()
 
-        privacy_enabled = self.bool_setting("camera/privacy_enabled", False)
+        privacy_enabled = pixy.privacy_enabled()
         self.privacy_toggle_action = QAction(self)
         self.privacy_toggle_action.setCheckable(True)
         self.privacy_toggle_action.setChecked(privacy_enabled)
@@ -776,48 +721,6 @@ class PixyGUI(QMainWindow):
     def quit_application(self):
         self.quitting = True
         self.close()
-
-    def set_camera_enabled(self, enabled):
-        if enabled:
-            mode = camera_toggle_tracking_mode(
-                True,
-                self.settings.value("camera/tracking", "idle"),
-                self.settings.value("camera/tracking", "idle"),
-            )
-            if self.backend(mode) is None:
-                return
-
-            self.camera_enabled = True
-            self.camera_override_tracking = mode
-            self.video_widget.show()
-            self.released_panel.hide()
-            self.preview_button.setEnabled(True)
-            self.preview_status.setText("Starting live preview...")
-            self.start_camera()
-            QTimer.singleShot(500, self.restore_camera_state)
-        else:
-            if self.virtual_active or self.virtual_process is not None:
-                self.message.setText(
-                    "Stop the virtual camera before disabling preview"
-                )
-                return
-
-            self.camera_enabled = False
-            self.camera_override_tracking = camera_toggle_tracking_mode(False)
-            self.backend(self.camera_override_tracking)
-            self.stop_camera()
-            self.video_widget.hide()
-            self.released_panel.setText(
-                "<b>CAMERA PREVIEW DISABLED</b><br><br>"
-                "Turn the camera on to view the live stream."
-            )
-            self.released_panel.show()
-            self.preview_button.setEnabled(False)
-            self.preview_status.setText("Preview disabled")
-            self.message.setText("Camera preview disabled")
-
-        self.settings.setValue("camera/enabled", self.camera_enabled)
-        self.settings.sync()
 
     def find_pixy_camera(self):
         for device in QMediaDevices.videoInputs():
@@ -984,6 +887,9 @@ class PixyGUI(QMainWindow):
 
         self.device_label.setText(device.description())
 
+        # Never leave a previous QCamera holding the V4L2 node open.
+        self.stop_camera()
+
         if not self.camera_formats:
             self.populate_resolutions(device)
 
@@ -1129,10 +1035,7 @@ class PixyGUI(QMainWindow):
     # --------------------------------------------------
 
     def start_background_virtual_camera(self):
-        if not should_autostart_virtual_camera(
-            self.start_minimized,
-            self.bool_setting("virtual/autostart", True),
-        ):
+        if not self.bool_setting("virtual/autostart", True):
             return
 
         if self.virtual_active or self.virtual_process is not None:
@@ -1146,38 +1049,8 @@ class PixyGUI(QMainWindow):
                 self.start_background_virtual_camera,
             )
 
-    def find_virtual_camera_device(self):
-        """
-        Locate the EMEET PIXY virtual camera by its V4L2 device name
-        instead of assuming a fixed /dev/video number.
-        """
-
-        root = Path("/sys/class/video4linux")
-
-        if not root.exists():
-            return None
-
-        devices = sorted(
-            root.glob("video*"),
-            key=lambda x: int(x.name.replace("video", ""))
-        )
-
-        for dev_dir in devices:
-            try:
-                name = (
-                    dev_dir / "name"
-                ).read_text().strip()
-            except Exception:
-                continue
-
-            if name == "EMEET PIXY Virtual Camera":
-                return f"/dev/{dev_dir.name}"
-
-        return None
-
-
     def refresh_virtual_device_status(self):
-        device = self.find_virtual_camera_device()
+        device = pixy.find_virtual_device()
 
         if device:
             self.virtual_device_status.setText(
@@ -1221,7 +1094,7 @@ class PixyGUI(QMainWindow):
         self.update_resolution_control_state()
 
     def find_virtual_pipeline_process(self, virtual_device):
-        physical_device = self.find_pixy_video_device()
+        physical_device = pixy.find_capture_device()
         if physical_device is None:
             return None
 
@@ -1258,59 +1131,6 @@ class PixyGUI(QMainWindow):
         self.resolution.setToolTip("")
 
 
-    def find_pixy_video_device(self):
-        """
-        Find the PIXY capture node dynamically instead of assuming
-        that it will always be /dev/video1.
-        """
-
-        root = Path("/sys/class/video4linux")
-
-        if not root.exists():
-            return None
-
-        devices = sorted(
-            root.glob("video*"),
-            key=lambda x: int(x.name.replace("video", ""))
-        )
-
-        for dev_dir in devices:
-            try:
-                name = (
-                    dev_dir / "name"
-                ).read_text().strip().upper()
-            except Exception:
-                continue
-
-            if "EMEET" not in name or "PIXY" not in name:
-                continue
-
-            device = f"/dev/{dev_dir.name}"
-
-            # PIXY exposes more than one video node.
-            # Select the node that actually exposes MJPEG capture.
-            try:
-                result = subprocess.run(
-                    [
-                        V4L2_CTL or "v4l2-ctl",
-                        "-d",
-                        device,
-                        "--list-formats-ext",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
-                )
-
-                if "MJPG" in result.stdout:
-                    return device
-
-            except Exception:
-                continue
-
-        return None
-
-
     def start_virtual_camera(self):
         if self.virtual_active or self.virtual_starting:
             return
@@ -1333,7 +1153,7 @@ class PixyGUI(QMainWindow):
 
         self.virtual_lock_held = True
 
-        virtual_device = self.find_virtual_camera_device()
+        virtual_device = pixy.find_virtual_device()
 
         if virtual_device is None:
             self.virtual_starting = False
@@ -1347,7 +1167,7 @@ class PixyGUI(QMainWindow):
             self.refresh_virtual_device_status()
             return
 
-        physical_device = self.find_pixy_video_device()
+        physical_device = pixy.find_capture_device()
 
         if physical_device is None:
             self.virtual_starting = False
@@ -1519,7 +1339,7 @@ class PixyGUI(QMainWindow):
             "EMEET PIXY Virtual Camera running"
         )
 
-        if self.bool_setting("camera/privacy_enabled", False):
+        if pixy.privacy_enabled():
             # Opening the physical stream can wake the camera out of privacy.
             QTimer.singleShot(
                 500,
@@ -1676,23 +1496,16 @@ class PixyGUI(QMainWindow):
     # BACKEND
     # --------------------------------------------------
 
-    def backend(self, *args):
-        if not BACKEND.exists():
-            self.message.setText(f"Backend missing: {BACKEND}")
+    def backend(self, command, value=None):
+        try:
+            output = pixy.execute(
+                command,
+                None if value is None else str(value),
+            )
+        except Exception as exc:
+            self.message.setText(f"ERROR: {exc}")
             return None
 
-        result = subprocess.run(
-            [sys.executable, str(BACKEND), *map(str, args)],
-            capture_output=True,
-            text=True
-        )
-
-        if result.returncode != 0:
-            error = result.stderr.strip() or result.stdout.strip()
-            self.message.setText("ERROR: " + error)
-            return None
-
-        output = result.stdout.strip()
         self.message.setText(output if output else "OK")
 
         return output
@@ -1731,97 +1544,33 @@ class PixyGUI(QMainWindow):
     # FEATURE STATE
     # --------------------------------------------------
 
-    def privacy_state_path(self):
-        state_home = os.environ.get(
-            "XDG_STATE_HOME",
-            str(Path.home() / ".local" / "state"),
-        )
-        return Path(state_home) / "emeet-pixy-control" / "privacy-state"
-
-    def write_privacy_state(self, enabled):
-        path = self.privacy_state_path()
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("on\n" if enabled else "off\n")
-        except OSError:
-            pass
-
-    def tracking_state_path(self):
-        return self.privacy_state_path().with_name("tracking-state")
-
-    def write_tracking_state(self, enabled):
-        path = self.tracking_state_path()
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("on\n" if enabled else "off\n")
-        except OSError:
-            pass
-
     def set_tracking_mode(self, mode):
         if mode not in ("idle", "track"):
             return
 
-        self.settings.setValue("camera/tracking", mode)
-        self.write_tracking_state(mode == "track")
-
-        if self.bool_setting("camera/privacy_enabled", False):
-            self.update_tracking_toggle_action(mode == "track")
-            return
-
-        if self.backend(mode) is not None:
+        command = "tracking-on" if mode == "track" else "tracking-off"
+        if self.backend(command) is not None:
             self.update_tracking_toggle_action(mode == "track")
 
     def set_privacy_mode(self, enabled):
-        if enabled:
-            status = self.backend("status")
-            if status:
-                privacy_position = {}
-                for line in status.splitlines():
-                    line = line.strip()
-                    for axis in ("pan", "tilt", "zoom"):
-                        if not line.startswith(f"{axis}:"):
-                            continue
-                        try:
-                            privacy_position[axis] = int(
-                                line.split(":", 1)[1]
-                                .strip()
-                                .split()[0]
-                            )
-                        except (ValueError, IndexError):
-                            pass
-                for axis, position in privacy_position.items():
-                    self.settings.setValue(
-                        f"camera/privacy_{axis}",
-                        position,
-                    )
-            if self.backend("privacy") is not None:
-                self.settings.setValue("camera/privacy_enabled", True)
-                self.write_privacy_state(True)
-        else:
-            tracking = normalize_choice(
-                self.settings.value("camera/tracking", "idle"),
-                ("idle", "track"),
-                "idle",
-            )
-            if self.backend(tracking) is None:
-                return
-            for axis in ("pan", "tilt", "zoom"):
-                saved_position = self.settings.value(
-                    f"camera/privacy_{axis}"
-                )
-                try:
-                    saved_position = int(saved_position)
-                except (TypeError, ValueError):
-                    saved_position = None
-                if saved_position is not None:
-                    self.backend(axis, saved_position)
-                    self.settings.setValue(
-                        f"camera/{axis}",
-                        saved_position,
-                    )
-            self.write_privacy_state(False)
-            self.settings.setValue("camera/privacy_enabled", False)
-            if not self.virtual_active and not self.preview_released:
+        if self.backend("privacy-on" if enabled else "privacy-off") is None:
+            self.update_privacy_toggle_action(pixy.privacy_enabled())
+            return
+        self.apply_privacy_state(enabled)
+
+    def apply_privacy_state(self, enabled, start_preview=True):
+        """Update the UI after privacy changed here or via the helper script."""
+        self.privacy_active = enabled
+        if not enabled:
+            # Keep restore_camera_state() from undoing the restored position.
+            for axis, position in pixy.load_privacy_position().items():
+                self.settings.setValue(f"camera/{axis}", position)
+            if (
+                start_preview
+                and self.camera is None
+                and not self.virtual_active
+                and not self.preview_released
+            ):
                 self.camera_enabled = True
                 self.video_widget.show()
                 self.released_panel.hide()
@@ -1830,6 +1579,13 @@ class PixyGUI(QMainWindow):
                 self.start_camera()
                 QTimer.singleShot(800, self.restore_camera_state)
         self.update_privacy_toggle_action(enabled)
+
+    def sync_shared_state(self):
+        privacy = pixy.privacy_enabled()
+        if privacy != self.privacy_active:
+            # A shortcut must not make a hidden app grab the physical camera.
+            self.apply_privacy_state(privacy, start_preview=self.isVisible())
+        self.update_tracking_toggle_action(pixy.tracking_enabled())
 
     def update_privacy_toggle_action(self, enabled):
         label = "Camera: On" if enabled else "Camera: Off"
@@ -1851,9 +1607,7 @@ class PixyGUI(QMainWindow):
             self.tracking_off_action.setEnabled(enabled)
 
     def toggle_privacy(self):
-        self.set_privacy_mode(
-            not self.bool_setting("camera/privacy_enabled", False)
-        )
+        self.set_privacy_mode(not pixy.privacy_enabled())
 
     def set_gesture(self, enabled):
         command = "gesture-on" if enabled else "gesture-off"
@@ -1916,12 +1670,41 @@ class PixyGUI(QMainWindow):
             "camera/enabled",
             True,
         )
-        self.settings.setValue("camera/privacy_enabled", True)
-        self.write_privacy_state(True)
+        try:
+            self.migrate_legacy_settings()
+            pixy.write_flag(pixy.PRIVACY_STATE, True)
+        except OSError as exc:
+            self.message.setText(f"ERROR: Cannot save camera state: {exc}")
+        self.privacy_active = True
         self.update_privacy_toggle_action(True)
-        self.update_tracking_toggle_action(
-            self.settings.value("camera/tracking", "idle") == "track"
-        )
+        self.update_tracking_toggle_action(pixy.tracking_enabled())
+
+    def migrate_legacy_settings(self):
+        """Move privacy/tracking state from QSettings to the shared state files."""
+        tracking = self.settings.value("camera/tracking")
+        tracking_file = pixy.state_dir() / pixy.TRACKING_STATE
+        if tracking is not None and not tracking_file.exists():
+            pixy.write_flag(pixy.TRACKING_STATE, tracking == "track")
+
+        position = {}
+        for axis in pixy.AXES:
+            try:
+                position[axis] = int(self.settings.value(f"camera/privacy_{axis}"))
+            except (TypeError, ValueError):
+                continue
+        if position and not pixy.load_privacy_position():
+            pixy.save_privacy_position(position)
+
+        for key in (
+            "camera/tracking",
+            "camera/privacy_enabled",
+            "camera/privacy_tracking",
+            *(f"camera/privacy_{axis}" for axis in pixy.AXES),
+            # Leftovers from the removed Startup Defaults panel.
+            "app/default_privacy",
+            "app/default_tracking",
+        ):
+            self.settings.remove(key)
 
     @Slot(bool)
     def on_prepare_for_sleep(self, going_to_sleep):
@@ -1952,16 +1735,12 @@ class PixyGUI(QMainWindow):
                 self.settings.value("camera/zoom", 100)
             )
 
-            tracking = self.camera_override_tracking
-            if tracking is None:
-                if self.bool_setting("camera/privacy_enabled", False):
-                    tracking = "privacy"
-                else:
-                    tracking = normalize_choice(
-                        self.settings.value("camera/tracking", "idle"),
-                        ("idle", "track"),
-                        "idle",
-                    )
+            if pixy.privacy_enabled():
+                tracking = "privacy"
+            elif pixy.tracking_enabled():
+                tracking = "track"
+            else:
+                tracking = "idle"
 
             gesture = self.bool_setting(
                 "camera/gesture",
@@ -2001,10 +1780,7 @@ class PixyGUI(QMainWindow):
                 apply("flicker", flicker)
 
             # Apply privacy last: PIXY HID settings can wake the video path.
-            if tracking in ("idle", "track", "privacy"):
-                apply(tracking)
-                if self.camera_override_tracking == tracking:
-                    self.camera_override_tracking = None
+            apply(tracking)
 
             apply("pan", pan)
             apply("tilt", tilt)
@@ -2035,38 +1811,7 @@ class PixyGUI(QMainWindow):
 
         self.status.setText(output)
 
-        parsed = {}
-
-        for line in output.splitlines():
-            line = line.strip()
-
-            if line.startswith("pan:"):
-                try:
-                    parsed["pan"] = int(
-                        line.split(":", 1)[1]
-                        .strip()
-                        .split()[0]
-                    )
-                except (ValueError, IndexError):
-                    pass
-
-            elif line.startswith("tilt:"):
-                try:
-                    parsed["tilt"] = int(
-                        line.split(":", 1)[1]
-                        .strip()
-                        .split()[0]
-                    )
-                except (ValueError, IndexError):
-                    pass
-
-            elif line.startswith("zoom:"):
-                try:
-                    parsed["zoom"] = int(
-                        line.split(":", 1)[1].strip()
-                    )
-                except ValueError:
-                    pass
+        parsed = pixy.parse_status(output)
 
         if "zoom" in parsed:
             self.zoom.blockSignals(True)

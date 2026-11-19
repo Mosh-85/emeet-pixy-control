@@ -1,22 +1,18 @@
 import os
-import stat
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import call, patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from emeet_pixy_control import backend
 from emeet_pixy_control.backend import build_hid_report, clamp, execute
-from emeet_pixy_control.gui import (
-    camera_toggle_tracking_mode,
-    normalize_choice,
-    resolve_startup_tracking,
-    should_autostart_virtual_camera,
-)
+from emeet_pixy_control.gui import PixyGUI, normalize_choice
 
 
 class BackendHelpersTest(unittest.TestCase):
@@ -55,6 +51,15 @@ class BackendHelpersTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             execute("status", 123)
 
+    def test_parse_status_reads_status_text(self):
+        with patch.object(backend, "get_control", side_effect=[-7200, 10800, 120]):
+            text = backend.status_text("/dev/video0")
+
+        self.assertEqual(
+            backend.parse_status(text),
+            {"pan": -2, "tilt": 3, "zoom": 120},
+        )
+
 
 class GuiSettingsDefaultsTest(unittest.TestCase):
     def test_normalize_choice_keeps_valid_values(self):
@@ -69,88 +74,130 @@ class GuiSettingsDefaultsTest(unittest.TestCase):
             "idle",
         )
 
-    def test_privacy_default_overrides_saved_tracking(self):
+
+class SharedPrivacyStateTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.start_patch(patch.dict(os.environ, {"XDG_STATE_HOME": tmp.name}))
+        self.start_patch(
+            patch.object(backend, "find_hidraw_device", return_value="/dev/hidraw0")
+        )
+        self.start_patch(
+            patch.object(backend, "find_video_device", return_value="/dev/video0")
+        )
+        self.read_position = self.start_patch(
+            patch.object(
+                backend,
+                "read_position",
+                return_value={"pan": 12, "tilt": -8, "zoom": 120},
+            )
+        )
+        self.set_tracking = self.start_patch(patch.object(backend, "set_tracking"))
+        self.set_control = self.start_patch(patch.object(backend, "set_control"))
+
+    def start_patch(self, patcher):
+        mock = patcher.start()
+        self.addCleanup(patcher.stop)
+        return mock
+
+    def test_privacy_toggle_restores_position_and_tracking_preference(self):
+        execute("privacy-toggle")
+        self.assertTrue(backend.privacy_enabled())
+        self.set_tracking.assert_called_once_with("/dev/hidraw0", 0x02)
+
+        self.set_tracking.reset_mock()
+        execute("tracking-on")
+        self.set_tracking.assert_not_called()
+        self.assertTrue(backend.tracking_enabled())
+
+        execute("privacy-toggle")
+        self.assertFalse(backend.privacy_enabled())
+        self.set_tracking.assert_called_once_with("/dev/hidraw0", 0x01)
+        self.set_control.assert_has_calls([
+            call("/dev/video0", "pan_absolute", 12 * backend.DEGREE_UNIT),
+            call("/dev/video0", "tilt_absolute", -8 * backend.DEGREE_UNIT),
+            call("/dev/video0", "zoom_absolute", 120),
+        ])
+
+    def test_repeated_privacy_on_keeps_original_position(self):
+        execute("privacy-on")
+        self.read_position.return_value = {"pan": -150, "tilt": -90, "zoom": 100}
+        execute("privacy-on")
+
         self.assertEqual(
-            resolve_startup_tracking("idle", "track", True),
-            "privacy",
+            backend.load_privacy_position(),
+            {"pan": 12, "tilt": -8, "zoom": 120},
         )
 
-    def test_privacy_off_prevents_saved_privacy(self):
-        self.assertEqual(
-            resolve_startup_tracking("privacy", "track", False),
-            "track",
-        )
+    def test_gui_migrates_legacy_settings(self):
+        class FakeSettings(dict):
+            def value(self, key, default=None):
+                return self.get(key, default)
 
-    def test_camera_toggle_overrides_privacy_state(self):
+            def remove(self, key):
+                self.pop(key, None)
+
+        settings = FakeSettings({
+            "camera/tracking": "track",
+            "camera/privacy_enabled": "true",
+            "camera/privacy_pan": "20",
+            "camera/privacy_tilt": "-5",
+            "camera/privacy_zoom": "110",
+            "camera/zoom": "100",
+        })
+
+        PixyGUI.migrate_legacy_settings(SimpleNamespace(settings=settings))
+
+        self.assertTrue(backend.tracking_enabled())
         self.assertEqual(
-            camera_toggle_tracking_mode(True, "track", "idle"),
-            "track",
+            backend.load_privacy_position(),
+            {"pan": 20, "tilt": -5, "zoom": 110},
         )
-        self.assertEqual(
-            camera_toggle_tracking_mode(True, "privacy", "track"),
-            "track",
-        )
-        self.assertEqual(camera_toggle_tracking_mode(False), "privacy")
+        self.assertEqual(settings, {"camera/zoom": "100"})
 
 
 class PrivacyToggleScriptTest(unittest.TestCase):
-    def test_toggle_persists_state_in_user_state_dir(self):
+    def test_actions_map_to_cli_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            bin_dir = tmp_path / "bin"
-            state_root = tmp_path / "state"
-            command_log = tmp_path / "commands.log"
-            bin_dir.mkdir()
-            state_root.mkdir()
-
-            backend = bin_dir / "emeet-pixy-cli"
-            backend.write_text(
+            bin_dir = Path(tmp)
+            command_log = bin_dir / "commands.log"
+            cli = bin_dir / "emeet-pixy-cli"
+            cli.write_text(
                 "#!/usr/bin/env bash\n"
-                "printf '%s\n' \"$*\" >> \"$EMEET_TEST_LOG\"\n"
-                "if [[ \"$1\" == \"status\" ]]; then\n"
-                "  printf 'Device: /dev/video0\\npan:  12 deg\\ntilt: -8 deg\\nzoom: 120\\n'\n"
-                "elif [[ \"$1\" == \"privacy\" ]]; then\n"
-                "  echo privacy\n"
-                "else\n"
-                "  echo idle\n"
-                "fi\n"
+                "printf '%s\\n' \"$*\" >> \"$EMEET_TEST_LOG\"\n"
             )
-            backend.chmod(backend.stat().st_mode | stat.S_IEXEC)
+            cli.chmod(0o755)
 
             env = os.environ.copy()
-            env["HOME"] = str(tmp_path)
-            env["XDG_STATE_HOME"] = str(state_root)
             env["EMEET_PIXY_VENV_BIN"] = str(bin_dir)
             env["EMEET_TEST_LOG"] = str(command_log)
-
             script = ROOT / "deploy" / "emeet-pixy-privacy-toggle"
-            subprocess.run(["bash", str(script), "toggle"], env=env, check=True)
 
-            state_file = state_root / "emeet-pixy-control" / "privacy-state"
-            self.assertTrue(state_file.exists())
-            self.assertEqual(state_file.read_text().strip(), "on")
+            actions = {
+                "on": "privacy-on",
+                "privacy": "privacy-on",
+                "off": "privacy-off",
+                "idle": "privacy-off",
+                "toggle": "privacy-toggle",
+                "track": "tracking-on",
+                "tracking-toggle": "tracking-toggle",
+            }
+            for action in actions:
+                subprocess.run(["bash", str(script), action], env=env, check=True)
 
-            subprocess.run(["bash", str(script), "toggle"], env=env, check=True)
-            commands = command_log.read_text()
-            self.assertIn("pan 12", commands)
-            self.assertIn("tilt -8", commands)
-            self.assertIn("zoom 120", commands)
-
-            subprocess.run(
-                ["bash", str(script), "tracking-toggle"],
-                env=env,
-                check=True,
+            self.assertEqual(
+                command_log.read_text().splitlines(),
+                list(actions.values()),
             )
-            tracking_state = state_root / "emeet-pixy-control" / "tracking-state"
-            self.assertEqual(tracking_state.read_text().strip(), "on")
-            self.assertEqual(state_file.read_text().strip(), "off")
 
-            subprocess.run(
-                ["bash", str(script), "tracking-toggle"],
+            invalid = subprocess.run(
+                ["bash", str(script), "bogus"],
                 env=env,
-                check=True,
+                capture_output=True,
+                check=False,
             )
-            self.assertEqual(tracking_state.read_text().strip(), "off")
+            self.assertEqual(invalid.returncode, 2)
 
 
 class GuiStartupModeTest(unittest.TestCase):
@@ -171,11 +218,6 @@ class GuiStartupModeTest(unittest.TestCase):
         camera_enabled = configured_preview and not background_mode
 
         self.assertFalse(camera_enabled)
-
-    def test_virtual_camera_autostarts_when_configured(self):
-        self.assertTrue(should_autostart_virtual_camera(True, True))
-        self.assertTrue(should_autostart_virtual_camera(False, True))
-        self.assertFalse(should_autostart_virtual_camera(True, False))
 
 
 if __name__ == "__main__":

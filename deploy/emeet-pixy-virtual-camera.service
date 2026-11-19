@@ -1,6 +1,7 @@
 [Unit]
 Description=EMEET PIXY Virtual Camera device
-After=systemd-modules-load.service
+# akmods (Fedora) builds v4l2loopback for a newly installed kernel during boot.
+After=systemd-modules-load.service akmods.service
 
 [Service]
 Type=oneshot

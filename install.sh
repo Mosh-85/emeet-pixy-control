@@ -44,8 +44,14 @@ fi
 
 mkdir -p "$APP_HOME" "$DESKTOP_DIR" "$ICON_DIR" "$BIN_DIR" "$USER_SERVICE_DIR"
 
-if [[ ! -x "$VENV/bin/python" ]]; then
-    python3 -m venv "$VENV"
+python_version=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+# A distro upgrade (e.g. Fedora 44 -> 45) can move python3 to a new minor
+# version, leaving the old venv without its packages. Recreate it in that case.
+if [[ ! -d "$VENV/lib/python$python_version" ]]; then
+    if [[ -d "$VENV" ]]; then
+        echo "Python changed to $python_version; recreating $VENV" >&2
+    fi
+    python3 -m venv --clear "$VENV"
 fi
 
 "$VENV/bin/python" -m pip install --upgrade "$ROOT"
@@ -66,7 +72,10 @@ install -m 0755 "$ROOT/deploy/emeet-pixy-privacy-toggle" "$BIN_DIR/emeet-pixy-pr
 cat > "$USER_SERVICE_FILE" <<SERVICE
 [Unit]
 Description=EMEET PIXY Control background service
+PartOf=graphical-session.target
 After=graphical-session.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -75,16 +84,14 @@ Restart=on-failure
 RestartSec=5
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 SERVICE
 chmod 0644 "$USER_SERVICE_FILE"
 
 if systemctl --user --version >/dev/null 2>&1; then
-    if command -v loginctl >/dev/null 2>&1; then
-        sudo loginctl enable-linger "$USER" || true
-    fi
     systemctl --user daemon-reload
-    systemctl --user enable emeet-pixy-control.service
+    # reenable also drops the default.target link left by older installs.
+    systemctl --user reenable emeet-pixy-control.service
     systemctl --user restart emeet-pixy-control.service || true
 fi
 

@@ -10,18 +10,14 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
 logger = logging.getLogger(__name__)
 
 VENDOR_ID = "328F"
@@ -39,6 +35,23 @@ STEP_DEG = 2
 STEP = STEP_DEG * DEGREE_UNIT
 
 V4L2_CTL = shutil.which("v4l2-ctl") or "/usr/bin/v4l2-ctl"
+VIRTUAL_CAMERA_NAME = "EMEET PIXY Virtual Camera"
+
+AXES = ("pan", "tilt", "zoom")
+PRIVACY_STATE = "privacy-state"
+TRACKING_STATE = "tracking-state"
+
+VIDEO_COMMANDS = (
+    "left", "right", "up", "down", "zoom-in", "zoom-out",
+    "center", "pan", "tilt", "zoom", "status", "flicker",
+)
+HID_COMMANDS = (
+    "idle", "track", "privacy", "gesture-on", "gesture-off",
+    "audio", "auto-privacy",
+)
+PRIVACY_COMMANDS = ("privacy-on", "privacy-off", "privacy-toggle")
+TRACKING_COMMANDS = ("tracking-on", "tracking-off", "tracking-toggle")
+COMMANDS = VIDEO_COMMANDS + HID_COMMANDS + PRIVACY_COMMANDS + TRACKING_COMMANDS
 
 
 class PixyError(RuntimeError):
@@ -61,30 +74,59 @@ def _video_candidates() -> Iterable[Path]:
     )
 
 
-def find_video_device() -> str | None:
-    """Return the physical PIXY video node that exposes PTZ controls."""
+def _named_video_nodes() -> Iterator[tuple[str, str]]:
     for dev_dir in _video_candidates():
         try:
-            name = (dev_dir / "name").read_text().strip().upper()
+            name = (dev_dir / "name").read_text().strip()
         except OSError:
             continue
-        if "EMEET" not in name or "PIXY" not in name or "VIRTUAL" in name:
-            continue
-        device = f"/dev/{dev_dir.name}"
-        try:
-            result = subprocess.run(
-                [V4L2_CTL, "-d", device, "-l"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if "pan_absolute" in result.stdout and "tilt_absolute" in result.stdout:
-            logger.debug(f"Found video device: {device}")
+        yield f"/dev/{dev_dir.name}", name
+
+
+def _physical_video_nodes() -> Iterator[str]:
+    for device, name in _named_video_nodes():
+        name = name.upper()
+        if "EMEET" in name and "PIXY" in name and "VIRTUAL" not in name:
+            yield device
+
+
+def _v4l2_query(device: str, *args: str, timeout: float = 5) -> str:
+    try:
+        result = subprocess.run(
+            [V4L2_CTL, "-d", device, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout
+
+
+def find_video_device() -> str | None:
+    """Return the physical PIXY video node that exposes PTZ controls."""
+    for device in _physical_video_nodes():
+        controls = _v4l2_query(device, "-l")
+        if "pan_absolute" in controls and "tilt_absolute" in controls:
             return device
-    logger.warning("No suitable video device found")
+    logger.debug("No PIXY video node with PTZ controls found")
+    return None
+
+
+def find_capture_device() -> str | None:
+    """Return the physical PIXY video node that streams MJPEG."""
+    for device in _physical_video_nodes():
+        if "MJPG" in _v4l2_query(device, "--list-formats-ext", timeout=2):
+            return device
+    return None
+
+
+def find_virtual_device() -> str | None:
+    """Return the v4l2loopback node created for the PIXY virtual camera."""
+    for device, name in _named_video_nodes():
+        if name == VIRTUAL_CAMERA_NAME:
+            return device
     return None
 
 
@@ -201,16 +243,149 @@ def set_auto_privacy(device: str, seconds: int) -> None:
     send_hid_report(device, [0x09, 0x02, 0x01, 0x01])
 
 
+def read_position(video_device: str) -> dict[str, int]:
+    """Return pan/tilt in degrees and zoom in native units."""
+    return {
+        "pan": get_control(video_device, "pan_absolute") // DEGREE_UNIT,
+        "tilt": get_control(video_device, "tilt_absolute") // DEGREE_UNIT,
+        "zoom": get_control(video_device, "zoom_absolute"),
+    }
+
+
+def apply_position(video_device: str, position: dict[str, int]) -> None:
+    """Move to pan/tilt degrees and zoom units; missing axes are left as-is."""
+    if "pan" in position:
+        set_control(
+            video_device,
+            "pan_absolute",
+            clamp(position["pan"] * DEGREE_UNIT, PAN_MIN, PAN_MAX),
+        )
+    if "tilt" in position:
+        set_control(
+            video_device,
+            "tilt_absolute",
+            clamp(position["tilt"] * DEGREE_UNIT, TILT_MIN, TILT_MAX),
+        )
+    if "zoom" in position:
+        set_control(
+            video_device,
+            "zoom_absolute",
+            clamp(position["zoom"], ZOOM_MIN, ZOOM_MAX),
+        )
+
+
 def status_text(video_device: str) -> str:
-    pan = get_control(video_device, "pan_absolute")
-    tilt = get_control(video_device, "tilt_absolute")
-    zoom = get_control(video_device, "zoom_absolute")
+    position = read_position(video_device)
     return (
         f"Device: {video_device}\n"
-        f"pan:  {pan // DEGREE_UNIT} deg\n"
-        f"tilt: {tilt // DEGREE_UNIT} deg\n"
-        f"zoom: {zoom}"
+        f"pan:  {position['pan']} deg\n"
+        f"tilt: {position['tilt']} deg\n"
+        f"zoom: {position['zoom']}"
     )
+
+
+def parse_status(text: str) -> dict[str, int]:
+    """Parse the pan/tilt/zoom values printed by status_text()."""
+    position = {}
+    for line in text.splitlines():
+        key, separator, rest = line.partition(":")
+        key = key.strip()
+        if not separator or key not in AXES:
+            continue
+        try:
+            position[key] = int(rest.split()[0])
+        except (IndexError, ValueError):
+            continue
+    return position
+
+
+# Privacy/tracking state is shared by the GUI, the CLI and the privacy-toggle
+# helper so that toggling from any of them keeps the others in sync.
+
+def state_dir() -> Path:
+    state_home = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
+    return Path(state_home) / "emeet-pixy-control"
+
+
+def read_flag(name: str) -> bool:
+    try:
+        return (state_dir() / name).read_text().strip() == "on"
+    except OSError:
+        return False
+
+
+def write_flag(name: str, enabled: bool) -> None:
+    path = state_dir() / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("on\n" if enabled else "off\n")
+
+
+def privacy_enabled() -> bool:
+    return read_flag(PRIVACY_STATE)
+
+
+def tracking_enabled() -> bool:
+    return read_flag(TRACKING_STATE)
+
+
+def save_privacy_position(position: dict[str, int]) -> None:
+    directory = state_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    for axis in AXES:
+        if axis in position:
+            (directory / f"privacy-{axis}").write_text(f"{position[axis]}\n")
+
+
+def load_privacy_position() -> dict[str, int]:
+    position = {}
+    for axis in AXES:
+        try:
+            position[axis] = int(
+                (state_dir() / f"privacy-{axis}").read_text().strip()
+            )
+        except (OSError, ValueError):
+            continue
+    return position
+
+
+def enable_privacy(hid_device: str, video_device: str | None) -> str:
+    """Enter privacy mode, remembering where the camera was pointing."""
+    if not privacy_enabled():
+        try:
+            if video_device is None:
+                raise PixyError("video device not found")
+            save_privacy_position(read_position(video_device))
+        except PixyError as exc:
+            logger.warning("Could not save the camera position: %s", exc)
+    set_tracking(hid_device, 0x02)
+    write_flag(PRIVACY_STATE, True)
+    return "Privacy mode ON"
+
+
+def disable_privacy(hid_device: str, video_device: str | None) -> str:
+    """Leave privacy mode and return to the saved position and tracking mode."""
+    set_tracking(hid_device, 0x01 if tracking_enabled() else 0x00)
+    position = load_privacy_position()
+    if position:
+        try:
+            if video_device is None:
+                raise PixyError("video device not found")
+            apply_position(video_device, position)
+        except PixyError as exc:
+            logger.warning("Could not restore the camera position: %s", exc)
+    write_flag(PRIVACY_STATE, False)
+    return "Privacy mode OFF"
+
+
+def set_tracking_preference(hid_device: str, enabled: bool) -> str:
+    """Store the tracking preference; apply it now unless privacy is active."""
+    label = "Tracking ON" if enabled else "Tracking OFF"
+    if privacy_enabled():
+        write_flag(TRACKING_STATE, enabled)
+        return f"{label} (applies when privacy mode is turned off)"
+    set_tracking(hid_device, 0x01 if enabled else 0x00)
+    write_flag(TRACKING_STATE, enabled)
+    return label
 
 
 def execute(command: str, value: str | None = None) -> str:
@@ -219,23 +394,29 @@ def execute(command: str, value: str | None = None) -> str:
     if value is not None and not isinstance(value, str):
         raise TypeError("Value must be a string or None")
 
-    video_commands = {
-        "left", "right", "up", "down", "zoom-in", "zoom-out",
-        "center", "pan", "tilt", "zoom", "status", "flicker",
-    }
-    hid_commands = {
-        "idle", "track", "privacy", "gesture-on", "gesture-off",
-        "audio", "auto-privacy",
-    }
+    hid_commands = HID_COMMANDS + PRIVACY_COMMANDS + TRACKING_COMMANDS
+    # Privacy commands save/restore the position when the video node exists.
+    wants_video = command in VIDEO_COMMANDS or command in PRIVACY_COMMANDS
 
-    video = find_video_device() if command in video_commands else None
+    video = find_video_device() if wants_video else None
     hid = find_hidraw_device() if command in hid_commands else None
 
-    if command in video_commands and not video:
+    if command in VIDEO_COMMANDS and not video:
         raise PixyError("EMEET PIXY video device not found")
     if command in hid_commands and not hid:
         raise PixyError("EMEET PIXY HID device not found")
 
+    if command == "privacy-toggle":
+        command = "privacy-off" if privacy_enabled() else "privacy-on"
+    if command == "tracking-toggle":
+        command = "tracking-off" if tracking_enabled() else "tracking-on"
+
+    if command == "privacy-on":
+        return enable_privacy(hid, video)
+    if command == "privacy-off":
+        return disable_privacy(hid, video)
+    if command in ("tracking-on", "tracking-off"):
+        return set_tracking_preference(hid, command == "tracking-on")
     if command == "idle":
         set_tracking(hid, 0x00)
         return "Tracking OFF (idle)"
@@ -292,21 +473,13 @@ def execute(command: str, value: str | None = None) -> str:
         set_control(video, "zoom_absolute", clamp(cur - 10, ZOOM_MIN, ZOOM_MAX))
         return ""
     if command == "center":
-        set_control(video, "pan_absolute", 0)
-        set_control(video, "tilt_absolute", 0)
-        set_control(video, "zoom_absolute", ZOOM_MIN)
+        apply_position(video, {"pan": 0, "tilt": 0, "zoom": ZOOM_MIN})
         return "Centered"
-    if command == "pan":
-        degrees = int(value or 0)
-        set_control(video, "pan_absolute", clamp(degrees * DEGREE_UNIT, PAN_MIN, PAN_MAX))
-        return ""
-    if command == "tilt":
-        degrees = int(value or 0)
-        set_control(video, "tilt_absolute", clamp(degrees * DEGREE_UNIT, TILT_MIN, TILT_MAX))
+    if command in ("pan", "tilt"):
+        apply_position(video, {command: int(value or 0)})
         return ""
     if command == "zoom":
-        zoom = int(value or ZOOM_MIN)
-        set_control(video, "zoom_absolute", clamp(zoom, ZOOM_MIN, ZOOM_MAX))
+        apply_position(video, {"zoom": int(value or ZOOM_MIN)})
         return ""
     if command == "status":
         return status_text(video)
@@ -316,25 +489,17 @@ def execute(command: str, value: str | None = None) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="EMEET PIXY Linux control backend")
-    parser.add_argument(
-        "command",
-        choices=[
-            "left", "right", "up", "down", "zoom-in", "zoom-out",
-            "center", "pan", "tilt", "zoom", "status", "idle", "track",
-            "privacy", "gesture-on", "gesture-off", "audio", "auto-privacy",
-            "flicker",
-        ],
-    )
+    parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("value", nargs="?")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
     args = build_parser().parse_args(argv)
     try:
         output = execute(args.command, args.value)
-    except (PixyError, ValueError) as exc:
-        logger.error(f"Error: {exc}")
+    except (PixyError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     if output:
