@@ -15,7 +15,7 @@ authors = [
 maintainers = [
   {name = "Mosh-85"}
 ]
-keywords = ["EMEET", "PIXY", "webcam", "Linux", "PTZ", "v4l2", "v4l2loopback"]
+keywords = ["EMEET", "PIXY", "webcam", "Linux", "PTZ", "v4l2"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: X11 Applications :: Qt",

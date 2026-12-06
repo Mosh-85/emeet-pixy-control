@@ -13,6 +13,8 @@ sys.path.insert(0, str(ROOT / "src"))
 from emeet_pixy_control import backend
 from emeet_pixy_control.backend import build_hid_report, clamp, execute
 from emeet_pixy_control.gui import PixyGUI, normalize_choice
+from PySide6.QtCore import QSettings
+from PySide6.QtWidgets import QApplication
 
 
 class BackendHelpersTest(unittest.TestCase):
@@ -212,12 +214,93 @@ class GuiStartupModeTest(unittest.TestCase):
         self.assertFalse(foreground.background)
         self.assertTrue(foreground.foreground)
 
-    def test_background_mode_does_not_require_preview_stream(self):
-        configured_preview = True
-        background_mode = True
-        camera_enabled = configured_preview and not background_mode
+    def test_direct_camera_startup_and_preview(self):
+        app = QApplication.instance() or QApplication([])
+        with (
+            tempfile.TemporaryDirectory() as config_dir,
+            patch(
+                "emeet_pixy_control.gui.QSettings",
+                return_value=QSettings(
+                    str(Path(config_dir) / "settings.ini"), QSettings.IniFormat
+                ),
+            ),
+            patch.object(PixyGUI, "setup_tray"),
+            patch.object(PixyGUI, "find_pixy_camera", return_value=None),
+            patch.object(PixyGUI, "backend", return_value="OK"),
+            patch.object(PixyGUI, "start_camera") as start_camera,
+            patch.object(PixyGUI, "stop_camera") as stop_camera,
+            patch("emeet_pixy_control.gui.QTimer.singleShot"),
+            patch.object(backend, "write_flag"),
+            patch.object(backend, "tracking_enabled", return_value=False),
+            patch.object(backend, "load_privacy_position", return_value={}),
+            patch.object(PixyGUI, "migrate_legacy_settings"),
+        ):
+            for background in (False, True):
+                with self.subTest(background=background):
+                    gui = PixyGUI(start_minimized=background)
+                    self.assertTrue(gui.preview_released)
+                    self.assertEqual(gui.device_label.text(), "Camera unavailable")
+                    self.assertEqual(gui.privacy_button.text(), "Privacy: On")
+                    self.assertFalse(gui.preview_restore_button.isEnabled())
+                    start_camera.assert_not_called()
 
-        self.assertFalse(camera_enabled)
+                    gui.apply_privacy_state(False)
+                    start_camera.assert_not_called()
+                    self.assertEqual(gui.privacy_button.text(), "Privacy: Off")
+                    self.assertTrue(gui.preview_restore_button.isEnabled())
+
+                    gui.toggle_preview()
+                    self.assertFalse(gui.preview_released)
+                    start_camera.assert_called_once()
+
+                    gui.apply_privacy_state(True)
+                    self.assertTrue(gui.preview_released)
+                    self.assertFalse(gui.preview_restore_button.isEnabled())
+                    self.assertGreaterEqual(stop_camera.call_count, 1)
+
+                    gui.shared_state_timer.stop()
+                    gui.deleteLater()
+                    start_camera.reset_mock()
+            app.processEvents()
+
+    def test_detected_camera_is_displayed_without_starting_preview(self):
+        app = QApplication.instance() or QApplication([])
+        device = SimpleNamespace(
+            description=lambda: "EMEET PIXY: EMEET PIXY",
+            videoFormats=lambda: [],
+        )
+        with (
+            tempfile.TemporaryDirectory() as config_dir,
+            patch(
+                "emeet_pixy_control.gui.QSettings",
+                return_value=QSettings(
+                    str(Path(config_dir) / "settings.ini"), QSettings.IniFormat
+                ),
+            ),
+            patch.object(PixyGUI, "setup_tray"),
+            patch.object(PixyGUI, "find_pixy_camera", return_value=device),
+            patch.object(PixyGUI, "backend", return_value="OK"),
+            patch.object(PixyGUI, "start_camera") as start_camera,
+            patch("emeet_pixy_control.gui.QTimer.singleShot"),
+            patch.object(backend, "write_flag"),
+            patch.object(backend, "tracking_enabled", return_value=False),
+            patch.object(PixyGUI, "migrate_legacy_settings"),
+        ):
+            gui = PixyGUI()
+            self.assertEqual(gui.device_label.text(), "EMEET PIXY: EMEET PIXY")
+            start_camera.assert_not_called()
+            gui.shared_state_timer.stop()
+            gui.deleteLater()
+            app.processEvents()
+
+    def test_camera_discovery_ignores_legacy_virtual_device(self):
+        virtual = SimpleNamespace(description=lambda: "EMEET PIXY Virtual Camera")
+        physical = SimpleNamespace(description=lambda: "EMEET PIXY: EMEET PIXY")
+        with patch(
+            "emeet_pixy_control.gui.QMediaDevices.videoInputs",
+            return_value=[virtual, physical],
+        ):
+            self.assertIs(PixyGUI.find_pixy_camera(None), physical)
 
 
 if __name__ == "__main__":

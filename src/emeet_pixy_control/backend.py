@@ -35,7 +35,6 @@ STEP_DEG = 2
 STEP = STEP_DEG * DEGREE_UNIT
 
 V4L2_CTL = shutil.which("v4l2-ctl") or "/usr/bin/v4l2-ctl"
-VIRTUAL_CAMERA_NAME = "EMEET PIXY Virtual Camera"
 
 AXES = ("pan", "tilt", "zoom")
 PRIVACY_STATE = "privacy-state"
@@ -111,22 +110,6 @@ def find_video_device() -> str | None:
         if "pan_absolute" in controls and "tilt_absolute" in controls:
             return device
     logger.debug("No PIXY video node with PTZ controls found")
-    return None
-
-
-def find_capture_device() -> str | None:
-    """Return the physical PIXY video node that streams MJPEG."""
-    for device in _physical_video_nodes():
-        if "MJPG" in _v4l2_query(device, "--list-formats-ext", timeout=2):
-            return device
-    return None
-
-
-def find_virtual_device() -> str | None:
-    """Return the v4l2loopback node created for the PIXY virtual camera."""
-    for device, name in _named_video_nodes():
-        if name == VIRTUAL_CAMERA_NAME:
-            return device
     return None
 
 

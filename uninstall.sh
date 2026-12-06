@@ -23,11 +23,13 @@ if systemctl --user --version >/dev/null 2>&1; then
     systemctl --user daemon-reload || true
 fi
 
-sudo systemctl disable --now emeet-pixy-virtual-camera.service >/dev/null 2>&1 || true
-sudo rm -f /etc/systemd/system/emeet-pixy-virtual-camera.service
+if [[ -f /etc/systemd/system/emeet-pixy-virtual-camera.service ]]; then
+    sudo systemctl disable --now emeet-pixy-virtual-camera.service
+    sudo rm -f /etc/systemd/system/emeet-pixy-virtual-camera.service \
+        /usr/local/lib/emeet-pixy-control/virtual-camera-device
+    sudo systemctl daemon-reload
+fi
 sudo rm -f /etc/udev/rules.d/70-emeet-pixy.rules
-sudo rm -rf /usr/local/lib/emeet-pixy-control
-sudo systemctl daemon-reload
 sudo udevadm control --reload-rules
 
 rm -rf "$APP_HOME"

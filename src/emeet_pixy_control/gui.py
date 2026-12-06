@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 
 import argparse
-import os
 import sys
 import subprocess
-import shutil
-import tempfile
 from pathlib import Path
 
 from emeet_pixy_control import __version__
 from emeet_pixy_control import backend as pixy
 
-from PySide6.QtCore import QEvent, QLockFile, Qt, QSettings, QTimer, QProcess, Slot
+from PySide6.QtCore import QEvent, Qt, QSettings, QTimer, Slot
 from PySide6.QtDBus import QDBusConnection
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtMultimedia import QCamera, QMediaCaptureSession, QMediaDevices
@@ -24,7 +21,6 @@ from PySide6.QtWidgets import (
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 ICON = PACKAGE_DIR / "assets" / "emeet-pixy-control.svg"
-FFMPEG = shutil.which("ffmpeg")
 
 APP_STYLESHEET = """
 QWidget {
@@ -77,7 +73,7 @@ QLabel#modeLabel {
     color: #f2b66d;
 }
 
-QLabel#statusLabel, QLabel#previewStatus, QLabel#virtualStatus {
+QLabel#statusLabel, QLabel#previewStatus {
     color: #a9babd;
 }
 
@@ -223,24 +219,9 @@ class PixyGUI(QMainWindow):
         self.settings = QSettings("emeet-pixy", "control")
         self.camera = None
         self.capture_session = None
-        self.camera_enabled = True
         self.restoring = False
         self.preview_released = False
 
-        self.virtual_process = None
-        self.virtual_external_pid = None
-        self.virtual_active = False
-        self.virtual_stopping = False
-        self.virtual_starting = False
-        self.virtual_lock = QLockFile(
-            str(
-                Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
-                / "emeet-pixy-control-virtual-camera.lock"
-            )
-        )
-        self.virtual_lock_held = False
-        self.preview_before_virtual = True
-        self.camera_before_virtual = True
         self.privacy_active = True
         self.preview_compact = False
         self.full_window_size = None
@@ -252,7 +233,7 @@ class PixyGUI(QMainWindow):
         self.launch_mode = (
             "Background autostart"
             if start_minimized
-            else "Preview test"
+            else "Camera controls"
         )
 
         self.setWindowTitle(f"EMEET PIXY Control v{__version__}")
@@ -299,7 +280,7 @@ class PixyGUI(QMainWindow):
         self.mode_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.mode_label.setStyleSheet("QLabel { font-weight: 600; }")
 
-        self.preview_restore_button = QPushButton("Resume Preview")
+        self.preview_restore_button = QPushButton("Start Preview")
         self.preview_restore_button.setObjectName("primaryButton")
         self.preview_restore_button.clicked.connect(self.toggle_preview)
         self.preview_restore_button.hide()
@@ -445,7 +426,7 @@ class PixyGUI(QMainWindow):
         tracking_off = QPushButton("Tracking OFF")
         self.tracking_on_button = tracking_on
         self.tracking_off_button = tracking_off
-        privacy = QPushButton("Camera: Off")
+        privacy = QPushButton("Privacy: On")
         privacy.setObjectName("privacyButton")
         privacy.setCheckable(True)
         self.privacy_button = privacy
@@ -508,47 +489,6 @@ class PixyGUI(QMainWindow):
 
         controls.addWidget(flicker_box)
 
-        # Virtual Camera
-        virtual_box = QGroupBox("Virtual Camera")
-        virtual_layout = QGridLayout(virtual_box)
-
-        self.virtual_device_status = QLabel("Device: checking...")
-        self.virtual_device_status.setAlignment(Qt.AlignCenter)
-
-        self.virtual_status = QLabel("Pipeline: Stopped")
-        self.virtual_status.setObjectName("virtualStatus")
-        self.virtual_status.setAlignment(Qt.AlignCenter)
-
-        self.virtual_start = QPushButton("Start")
-        self.virtual_stop = QPushButton("Stop")
-        self.virtual_start.setObjectName("primaryButton")
-        self.virtual_stop.setObjectName("dangerButton")
-
-        self.virtual_start.clicked.connect(
-            self.start_virtual_camera
-        )
-
-        self.virtual_stop.clicked.connect(
-            lambda: self.stop_virtual_camera(True)
-        )
-
-        self.virtual_stop.setEnabled(False)
-
-        virtual_layout.addWidget(
-            self.virtual_device_status, 0, 0, 1, 2
-        )
-        virtual_layout.addWidget(
-            self.virtual_status, 1, 0, 1, 2
-        )
-        virtual_layout.addWidget(
-            self.virtual_start, 2, 0
-        )
-        virtual_layout.addWidget(
-            self.virtual_stop, 2, 1
-        )
-
-        controls.addWidget(virtual_box)
-
         # Status
         status_box = QGroupBox("Camera Status")
         status_layout = QVBoxLayout(status_box)
@@ -585,39 +525,29 @@ class PixyGUI(QMainWindow):
 
         self.load_saved_ui_state()
         device = self.find_pixy_camera()
-        if device is not None and not self.camera_formats:
-            self.populate_resolutions(device)
-
-        if self.start_minimized:
-            self.camera_enabled = False
+        if device is None:
+            self.device_label.setText("Camera unavailable")
+        else:
+            self.device_label.setText(device.description())
+            if not self.camera_formats:
+                self.populate_resolutions(device)
 
         # The app always starts in privacy mode; load_saved_ui_state() has
         # already recorded that in the shared state file.
-        self.backend("privacy")
-        self.video_widget.hide()
-        self.released_panel.setText(
-            "<b>PRIVACY MODE ACTIVE</b><br><br>"
-            "The camera stream is hidden until privacy is turned off."
-        )
-        self.released_panel.show()
-        self.preview_button.setEnabled(False)
-        self.preview_status.setText("Privacy active — preview hidden")
-        self.refresh_status(save=False)
+        privacy_result = self.backend("privacy")
+        privacy_error = self.message.text() if privacy_result is None else None
+        self.toggle_preview()
+        self.preview_restore_button.setEnabled(False)
+        self.preview_restore_button.setToolTip("Turn off privacy to start preview")
+        status_ok = self.refresh_status(save=False)
+        if privacy_error is not None:
+            self.message.setText(privacy_error)
+        elif status_ok:
+            self.message.setText("Privacy active — turn it off to use the camera")
 
-        self.refresh_virtual_device_status()
-
-        self.virtual_device_timer = QTimer(self)
-        self.virtual_device_timer.timeout.connect(
-            self.refresh_virtual_device_status
-        )
-        self.virtual_device_timer.timeout.connect(self.sync_shared_state)
-        self.virtual_device_timer.start(3000)
-
-        if self.bool_setting("virtual/autostart", True):
-            QTimer.singleShot(
-                1500,
-                self.start_background_virtual_camera,
-            )
+        self.shared_state_timer = QTimer(self)
+        self.shared_state_timer.timeout.connect(self.sync_shared_state)
+        self.shared_state_timer.start(3000)
 
         # Allow USB/video startup to settle before restoring saved settings.
         QTimer.singleShot(800, self.restore_camera_state)
@@ -708,6 +638,8 @@ class PixyGUI(QMainWindow):
 
     def toggle_control_panel(self):
         if self.isVisible():
+            if not self.preview_released:
+                self.toggle_preview()
             self.hide()
             if self.panel_toggle_action is not None:
                 self.panel_toggle_action.setText("Show Control Panel")
@@ -725,7 +657,7 @@ class PixyGUI(QMainWindow):
     def find_pixy_camera(self):
         for device in QMediaDevices.videoInputs():
             name = device.description().upper()
-            if "EMEET" in name and "PIXY" in name:
+            if "EMEET" in name and "PIXY" in name and "VIRTUAL" not in name:
                 return device
         return None
 
@@ -858,14 +790,9 @@ class PixyGUI(QMainWindow):
 
         self.update_resolution_info()
 
-        if self.virtual_active:
-            self.stop_virtual_camera(False)
-            self.start_virtual_camera()
-            return
-
         # Re-open the camera with the newly selected format,
         # unless another application currently owns the stream.
-        if not self.preview_released and self.camera_enabled:
+        if not self.preview_released:
             self.stop_camera()
             self.start_camera()
 
@@ -875,7 +802,7 @@ class PixyGUI(QMainWindow):
             )
 
     def start_camera(self):
-        if self.virtual_active or self.virtual_process is not None:
+        if self.preview_released or self.privacy_active:
             return
 
         device = self.find_pixy_camera()
@@ -941,11 +868,11 @@ class PixyGUI(QMainWindow):
                 "Controls active — video stream released"
             )
 
-            self.preview_button.setText("Resume Preview")
+            self.preview_button.setText("Start Preview")
 
             # External application now owns the video mode.
             self.resolution.setEnabled(False)
-            self.zoom.setEnabled(False)
+            self.zoom.setEnabled(True)
 
             self.resolution.setToolTip(
                 "Video mode is controlled by the application using the camera"
@@ -963,6 +890,9 @@ class PixyGUI(QMainWindow):
             self.compact_preview_layout()
 
         else:
+            if self.privacy_active:
+                self.message.setText("Turn off privacy before starting preview")
+                return
             self.preview_released = False
 
             self.restore_preview_layout()
@@ -1014,12 +944,6 @@ class PixyGUI(QMainWindow):
             self.resize(self.full_window_size)
             self.full_window_size = None
 
-    def restart_camera(self):
-        self.preview_status.setText("Restarting preview...")
-        self.stop_camera()
-        self.start_camera()
-        QTimer.singleShot(500, self.restore_camera_state)
-
     def camera_active_changed(self, active):
         self.preview_status.setText(
             "Live" if active else "Preview stopped"
@@ -1029,468 +953,6 @@ class PixyGUI(QMainWindow):
         self.preview_status.setText(
             f"Camera error: {error_string}"
         )
-
-    # --------------------------------------------------
-    # VIRTUAL CAMERA
-    # --------------------------------------------------
-
-    def start_background_virtual_camera(self):
-        if not self.bool_setting("virtual/autostart", True):
-            return
-
-        if self.virtual_active or self.virtual_process is not None:
-            return
-
-        self.start_virtual_camera()
-
-        if not self.virtual_active:
-            QTimer.singleShot(
-                3000,
-                self.start_background_virtual_camera,
-            )
-
-    def refresh_virtual_device_status(self):
-        device = pixy.find_virtual_device()
-
-        if device:
-            self.virtual_device_status.setText(
-                f"Device: Ready — {device}"
-            )
-            external_pid = self.find_virtual_pipeline_process(device)
-            if external_pid and self.virtual_process is None:
-                if not self.virtual_active:
-                    self.preview_before_virtual = not self.preview_released
-                    self.camera_before_virtual = self.camera_enabled
-                    self.stop_camera()
-                    self.compact_preview_layout()
-                    self.preview_restore_button.setEnabled(False)
-                    self.preview_button.setEnabled(False)
-                    self.preview_status.setText(
-                        "Virtual camera active — preview unavailable"
-                    )
-                    self.virtual_stop.setEnabled(True)
-                self.virtual_external_pid = external_pid
-                self.virtual_active = True
-                self.virtual_status.setText(
-                    "Pipeline: Running — existing FFmpeg process"
-                )
-            elif (
-                self.virtual_process is None
-                and self.virtual_external_pid is not None
-            ):
-                self.virtual_external_pid = None
-                self.virtual_active = False
-                self.virtual_status.setText("Pipeline: Stopped")
-                self.restore_after_virtual_camera()
-            self.virtual_start.setEnabled(
-                not self.virtual_active and self.virtual_process is None
-            )
-        else:
-            self.virtual_device_status.setText(
-                "Device: Missing"
-            )
-            self.virtual_start.setEnabled(False)
-
-        self.update_resolution_control_state()
-
-    def find_virtual_pipeline_process(self, virtual_device):
-        physical_device = pixy.find_capture_device()
-        if physical_device is None:
-            return None
-
-        result = subprocess.run(
-            ["pgrep", "-af", "ffmpeg"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        for line in result.stdout.splitlines():
-            parts = line.split(None, 1)
-            if len(parts) != 2:
-                continue
-            if physical_device in parts[1] and virtual_device in parts[1]:
-                try:
-                    return int(parts[0])
-                except ValueError:
-                    continue
-        return None
-
-    def update_resolution_control_state(self):
-        if self.virtual_active:
-            self.resolution.setEnabled(True)
-            self.resolution.setToolTip(
-                "Changing resolution restarts the virtual-camera pipeline"
-            )
-            return
-
-        if self.virtual_starting or self.preview_released:
-            self.resolution.setEnabled(False)
-            return
-
-        self.resolution.setEnabled(True)
-        self.resolution.setToolTip("")
-
-
-    def start_virtual_camera(self):
-        if self.virtual_active or self.virtual_starting:
-            return
-
-        self.virtual_starting = True
-        self.resolution.setEnabled(True)
-        self.resolution.setToolTip(
-            "Changing resolution restarts the virtual-camera pipeline"
-        )
-
-        if not self.virtual_lock.tryLock(0):
-            self.virtual_starting = False
-            self.message.setText(
-                "Virtual camera is already running in another app window"
-            )
-            self.virtual_status.setText(
-                "Pipeline: Already running"
-            )
-            return
-
-        self.virtual_lock_held = True
-
-        virtual_device = pixy.find_virtual_device()
-
-        if virtual_device is None:
-            self.virtual_starting = False
-            self.release_virtual_lock()
-            self.message.setText(
-                "EMEET PIXY Virtual Camera is not available"
-            )
-            self.virtual_status.setText(
-                "Pipeline: Device missing"
-            )
-            self.refresh_virtual_device_status()
-            return
-
-        physical_device = pixy.find_capture_device()
-
-        if physical_device is None:
-            self.virtual_starting = False
-            self.release_virtual_lock()
-            self.message.setText(
-                "EMEET PIXY capture device not found"
-            )
-            self.virtual_status.setText(
-                "PIXY unavailable"
-            )
-            return
-
-        resolution = str(
-            self.resolution.currentData()
-            or "1280x720"
-        )
-
-        try:
-            width, height = [
-                int(x)
-                for x in resolution.split("x", 1)
-            ]
-        except Exception:
-            width, height = 1280, 720
-            resolution = "1280x720"
-
-        self.preview_before_virtual = (
-            not self.preview_released
-        )
-        self.camera_before_virtual = self.camera_enabled
-
-        # Qt must release the physical stream before FFmpeg opens it.
-        self.stop_camera()
-
-        self.compact_preview_layout()
-        self.preview_restore_button.setEnabled(False)
-
-        self.preview_status.setText(
-            "Starting virtual camera..."
-        )
-
-        self.preview_button.setEnabled(False)
-
-        self.virtual_start.setEnabled(False)
-        self.virtual_stop.setEnabled(True)
-
-        self.virtual_status.setText(
-            f"Pipeline: Starting — {resolution} @ 30 fps"
-        )
-
-        self.message.setText(
-            "Starting virtual camera"
-        )
-
-        # Give Qt a moment to fully release /dev/videoX.
-        QTimer.singleShot(
-            350,
-            lambda: self.launch_virtual_camera(
-                physical_device,
-                virtual_device,
-                resolution,
-                width,
-                height,
-            )
-        )
-
-
-    def launch_virtual_camera(
-        self,
-        physical_device,
-        virtual_device,
-        resolution,
-        width,
-        height,
-    ):
-        if self.virtual_process is not None:
-            self.virtual_starting = False
-            self.release_virtual_lock()
-            return
-
-        process = QProcess(self)
-
-        if not FFMPEG:
-            self.virtual_starting = False
-            self.release_virtual_lock()
-            self.virtual_status.setText("Pipeline: FFmpeg missing")
-            self.message.setText("FFmpeg is required for Virtual Camera mode")
-            self.restore_after_virtual_camera()
-            return
-
-        process.setProgram(FFMPEG)
-
-        process.setArguments(
-            [
-                "-hide_banner",
-                "-loglevel",
-                "warning",
-
-                "-f",
-                "v4l2",
-
-                "-input_format",
-                "mjpeg",
-
-                "-video_size",
-                resolution,
-
-                "-framerate",
-                "30",
-
-                "-i",
-                physical_device,
-
-                "-vf",
-                "format=yuv420p",
-
-                "-f",
-                "v4l2",
-
-                virtual_device,
-            ]
-        )
-
-        process.setProcessChannelMode(
-            QProcess.ProcessChannelMode.MergedChannels
-        )
-
-        process.finished.connect(
-            self.virtual_process_finished
-        )
-
-        self.virtual_process = process
-
-        process.start()
-
-        if not process.waitForStarted(3000):
-            error = process.errorString()
-
-            self.virtual_process = None
-            self.virtual_starting = False
-            self.release_virtual_lock()
-
-            self.virtual_status.setText(
-                "Pipeline: Failed to start"
-            )
-
-            self.message.setText(
-                f"Virtual camera error: {error}"
-            )
-
-            self.restore_after_virtual_camera()
-
-            return
-
-        self.virtual_active = True
-        self.virtual_starting = False
-
-        self.virtual_status.setText(
-            f"Pipeline: Running — {width} × {height} @ 30 fps"
-        )
-
-        self.update_resolution_control_state()
-
-        self.preview_status.setText(
-            "Virtual output active"
-        )
-
-        self.message.setText(
-            "EMEET PIXY Virtual Camera running"
-        )
-
-        if pixy.privacy_enabled():
-            # Opening the physical stream can wake the camera out of privacy.
-            QTimer.singleShot(
-                500,
-                lambda: self.backend("privacy"),
-            )
-
-        # We know the exact resolution selected by FFmpeg,
-        # so native zoom availability remains predictable.
-        self.update_resolution_info()
-
-
-    def stop_virtual_camera(
-        self,
-        restore_preview=True,
-    ):
-        self.virtual_stopping = True
-
-        process = self.virtual_process
-
-        if process is None and self.virtual_external_pid is not None:
-            subprocess.run(
-                ["kill", str(self.virtual_external_pid)],
-                check=False,
-            )
-            self.virtual_external_pid = None
-
-        if process is not None:
-            if (
-                process.state()
-                != QProcess.ProcessState.NotRunning
-            ):
-                process.terminate()
-
-                if not process.waitForFinished(2000):
-                    process.kill()
-                    process.waitForFinished(1000)
-
-            process.deleteLater()
-
-        self.virtual_process = None
-        self.virtual_external_pid = None
-        self.virtual_active = False
-        self.virtual_stopping = False
-        self.virtual_starting = False
-        self.release_virtual_lock()
-
-        self.virtual_status.setText("Pipeline: Stopped")
-
-        self.virtual_start.setEnabled(True)
-        self.virtual_stop.setEnabled(False)
-
-        if restore_preview:
-            self.restore_after_virtual_camera()
-
-
-    def virtual_process_finished(
-        self,
-        exit_code,
-        exit_status,
-    ):
-        if self.virtual_stopping:
-            return
-
-        if not self.virtual_active:
-            return
-
-        self.virtual_process = None
-        self.virtual_active = False
-        self.virtual_starting = False
-        self.release_virtual_lock()
-
-        self.virtual_status.setText(
-            f"Pipeline: Stopped unexpectedly ({exit_code})"
-        )
-
-        self.virtual_start.setEnabled(True)
-        self.virtual_stop.setEnabled(False)
-
-        self.message.setText(
-            "Virtual camera process stopped"
-        )
-
-        self.restore_after_virtual_camera()
-
-
-    def restore_after_virtual_camera(self):
-        self.preview_button.setEnabled(True)
-
-        if self.preview_before_virtual:
-            self.camera_enabled = True
-            self.settings.setValue("camera/enabled", True)
-            self.restore_preview_layout()
-            self.preview_released = False
-
-            self.released_panel.hide()
-            self.video_widget.show()
-
-            self.preview_button.setText(
-                "Release Preview"
-            )
-
-            self.resolution.setEnabled(True)
-
-            self.preview_status.setText(
-                "Starting live preview..."
-            )
-
-            QTimer.singleShot(
-                300,
-                self.start_camera
-            )
-
-            QTimer.singleShot(
-                800,
-                self.restore_camera_state
-            )
-
-        else:
-            # Return to Direct/Release mode.
-            self.preview_released = True
-            self.preview_restore_button.setEnabled(True)
-
-            self.video_widget.hide()
-
-            self.released_panel.setText(
-                "<b>CAMERA PREVIEW RELEASED</b><br><br>"
-                "EMEET PIXY is available to Google Meet, OBS, "
-                "Teams, and other applications.<br><br>"
-                "Camera controls remain active."
-            )
-
-            self.released_panel.show()
-
-            self.preview_button.setText(
-                "Resume Preview"
-            )
-
-            self.preview_status.setText(
-                "Controls active — video stream released"
-            )
-
-            self.resolution.setEnabled(False)
-            self.zoom.setEnabled(False)
-
-    def release_virtual_lock(self):
-        if not self.virtual_lock_held:
-            return
-
-        self.virtual_lock.unlock()
-        self.virtual_lock_held = False
-
 
     # --------------------------------------------------
     # BACKEND
@@ -1558,37 +1020,30 @@ class PixyGUI(QMainWindow):
             return
         self.apply_privacy_state(enabled)
 
-    def apply_privacy_state(self, enabled, start_preview=True):
+    def apply_privacy_state(self, enabled):
         """Update the UI after privacy changed here or via the helper script."""
         self.privacy_active = enabled
         if not enabled:
             # Keep restore_camera_state() from undoing the restored position.
             for axis, position in pixy.load_privacy_position().items():
                 self.settings.setValue(f"camera/{axis}", position)
-            if (
-                start_preview
-                and self.camera is None
-                and not self.virtual_active
-                and not self.preview_released
-            ):
-                self.camera_enabled = True
-                self.video_widget.show()
-                self.released_panel.hide()
-                self.preview_button.setEnabled(True)
-                self.preview_status.setText("Starting live preview...")
-                self.start_camera()
-                QTimer.singleShot(800, self.restore_camera_state)
+        elif not self.preview_released:
+            self.toggle_preview()
+        self.preview_restore_button.setEnabled(not enabled)
+        self.preview_restore_button.setToolTip(
+            "Turn off privacy to start preview" if enabled else ""
+        )
+        self.preview_button.setEnabled(not enabled)
         self.update_privacy_toggle_action(enabled)
 
     def sync_shared_state(self):
         privacy = pixy.privacy_enabled()
         if privacy != self.privacy_active:
-            # A shortcut must not make a hidden app grab the physical camera.
-            self.apply_privacy_state(privacy, start_preview=self.isVisible())
+            self.apply_privacy_state(privacy)
         self.update_tracking_toggle_action(pixy.tracking_enabled())
 
     def update_privacy_toggle_action(self, enabled):
-        label = "Camera: On" if enabled else "Camera: Off"
+        label = "Privacy: On" if enabled else "Privacy: Off"
         if self.privacy_toggle_action is not None:
             self.privacy_toggle_action.setChecked(enabled)
             self.privacy_toggle_action.setText(label)
@@ -1666,10 +1121,6 @@ class PixyGUI(QMainWindow):
         if index >= 0:
             self.flicker.setCurrentIndex(index)
 
-        self.camera_enabled = self.bool_setting(
-            "camera/enabled",
-            True,
-        )
         try:
             self.migrate_legacy_settings()
             pixy.write_flag(pixy.PRIVACY_STATE, True)
@@ -1834,6 +1285,8 @@ class PixyGUI(QMainWindow):
 
     def closeEvent(self, event):
         if not self.quitting and self.tray is not None:
+            if not self.preview_released:
+                self.toggle_preview()
             self.hide()
             if self.panel_toggle_action is not None:
                 self.panel_toggle_action.setText("Show Control Panel")
@@ -1848,9 +1301,6 @@ class PixyGUI(QMainWindow):
         )
 
         self.settings.sync()
-
-        if self.virtual_active or self.virtual_process is not None:
-            self.stop_virtual_camera(False)
 
         self.stop_camera()
 
@@ -1867,7 +1317,7 @@ def build_parser():
     parser.add_argument(
         "--foreground",
         action="store_true",
-        help="Start with the visible preview window for testing and manual use.",
+        help="Start with the visible control window.",
     )
     return parser
 
