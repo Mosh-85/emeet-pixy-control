@@ -1,15 +1,17 @@
 # EMEET PIXY Control
 
-Control the **EMEET PIXY** webcam (`328f:00c0`) from a native Linux desktop app.
-Select the physical PIXY directly in your video applications; no virtual
-camera, `v4l2loopback`, kernel module signing, or MOK enrollment is required.
+Control the **EMEET PIXY** webcam (`328f:00c0`) from a native Linux desktop
+app, and select the physical camera directly in your video applications.
+The app uses Linux **V4L2** and the camera's HID interface for controls. It
+does not require a virtual camera, `v4l2loopback`, kernel module signing, or
+MOK enrollment.
 
 > **Unofficial community project.** Not affiliated with or endorsed by EMEET.
 > EMEET and PIXY are trademarks of their respective owner.
 
-Developed and tested with the EMEET PIXY on Fedora 44 with KDE Plasma. Also
-tested on CachyOS; other distributions and desktop environments are welcome to
-try it. The direct-camera redesign needs additional hardware testing.
+Developed on Fedora with KDE Plasma. Direct video, tracking and manual movement
+have been tested on Fedora 45; earlier versions were also tested on Fedora 44
+and CachyOS. Other setups are welcome to try it and report issues.
 
 ## Features
 
@@ -22,11 +24,18 @@ try it. The direct-camera redesign needs additional hardware testing.
 
 ## Using the camera
 
-The app starts in privacy mode and leaves the video stream released, including
-when launched in the background. Click **Privacy: On** in the control panel or
-tray to turn privacy off, then select **EMEET PIXY** in Meet, Teams, OBS, or
-another application.
-The camera controls remain available while that application uses the stream.
+1. Open the control panel. If the background app is already running,
+   right-click its system-tray icon and select **Show Control Panel**.
+2. The app starts in privacy mode and leaves the video stream released. Click
+   **Privacy: On** to turn privacy off.
+3. Select the physical **EMEET PIXY** in Meet, Teams, OBS, or another video
+   application. Camera controls remain available while it uses the stream.
+4. To use face tracking, click **Tracking ON** and test with video running and
+   your face in view. Use **Tracking OFF** for manual pan and tilt.
+
+The privacy label shows the current app-selected state, not the action.
+Tracking selections made while privacy is on take effect when privacy is
+turned off. A single click on the tray icon also toggles privacy.
 
 For an in-app preview, first close or release the camera in the other
 application, then click **Start Preview**. Click **Release Preview** before
@@ -92,6 +101,11 @@ switch modes directly without updating shared state.
 - **Camera unavailable in a video application:** turn privacy off, release the
   preview and close any other application using the camera. Select the physical
   PIXY, not an old virtual-camera entry.
+- **Tracking does not respond:** turn privacy off, enable tracking, and test
+  with a video stream running and your face in view. Tracking selected while
+  privacy is on is applied when privacy is turned off.
+- **Control panel does not open from the launcher:** if the background service
+  is running, use the tray icon and choose **Show Control Panel**.
 - **HID permission denied:** check `/etc/udev/rules.d/70-emeet-pixy.rules`,
   then reconnect the PIXY.
 - **App fails after a distribution upgrade:** update the repository and rerun

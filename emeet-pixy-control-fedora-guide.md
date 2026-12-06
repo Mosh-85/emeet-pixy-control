@@ -1,8 +1,7 @@
 # Install EMEET PIXY Control on Fedora
 
-This guide covers the physical EMEET PIXY webcam on Fedora. The original app
-was tested on Fedora 44; the direct-camera redesign and Fedora 45 need further
-hardware validation.
+This guide covers the physical EMEET PIXY webcam on Fedora. Direct video,
+tracking and manual movement have been tested on Fedora 45 with KDE Plasma.
 
 ## 1. Install prerequisites
 
@@ -11,9 +10,9 @@ sudo dnf install git python3 python3-pip v4l-utils
 ```
 
 No RPM Fusion, `v4l2loopback`, akmods, kernel headers, or FFmpeg command is
-required by this app. Fedora's normal USB webcam driver handles the physical
-camera. Secure Boot can remain enabled; no MOK enrollment is needed for this
-setup.
+required by this app. Fedora's normal USB webcam driver and V4L2 handle the
+physical camera. Secure Boot can remain enabled; no MOK enrollment is needed
+for this setup.
 
 ## 2. Install
 
@@ -40,10 +39,16 @@ Check that the physical camera is detected:
 v4l2-ctl --list-devices
 ```
 
-Open **EMEET PIXY Control**, turn privacy off, and select **EMEET PIXY** in
-your meeting or recording app. The control panel does not open the video stream
-until you click **Start Preview**. Release preview before opening the camera
-in another app.
+Open **EMEET PIXY Control**. If it is already running in the background,
+right-click its tray icon and select **Show Control Panel**. Click
+**Privacy: On** to turn privacy off, then select the physical **EMEET PIXY**
+in your meeting or recording app. The control panel does not open the video
+stream until you click **Start Preview**. Release preview before opening the
+camera in another app.
+
+To test tracking, click **Tracking ON** with video running and your face in
+view. Tracking selected while privacy is on is applied after privacy is turned
+off. Use **Tracking OFF** for manual movement.
 
 If the app stops starting after a Fedora upgrade, update the repository and
 rerun `./install.sh` to rebuild its Python environment.
